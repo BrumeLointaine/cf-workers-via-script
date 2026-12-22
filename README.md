@@ -1,4 +1,4 @@
-# Cloudflare Workers 手机代码助手（Via 全选/替换）
+# cfworkersscript
 
 Cloudflare Workers 网页编辑器在手机上长按没有「全选」，想整段复制或替换代码非常麻烦。这个油猴脚本在编辑页加一个可拖动的悬浮按钮，点开菜单就能操作入口文件的全部代码。
 
@@ -6,9 +6,8 @@ Cloudflare Workers 网页编辑器在手机上长按没有「全选」，想整�
 
 打开脚本直链，按浏览器提示安装：
 
-https://raw.githubusercontent.com/BrumeLointaine/cf-workers-via-script/main/cf-workers-via-script.user.js
+https://raw.githubusercontent.com/BrumeLointaine/cf-workers-via-script/main/cf-workers-script.user.js
 
-Via 浏览器用户：把脚本内容复制到 Via 设置 → 脚本中新建并开启，匹配域名填 `dash.cloudflare.com`。
 
 ## 功能
 

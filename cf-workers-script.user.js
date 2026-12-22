@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         cfworkersscript
+// @name         CF Workers Script
 // @namespace    https://github.com/BrumeLointaine
-// @version      2.3.5
+// @version      2.3.6
 // @description  手机上全选、复制、替换、清空 Cloudflare Workers 编辑器代码，支持 Via 浏览器，可拖动悬浮按钮
 // @author       BrumeLointaine
 // @license      MIT

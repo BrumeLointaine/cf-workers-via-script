@@ -1,4 +1,4 @@
-# cfworkersscript
+# CF Workers Script
 
 Cloudflare Workers 网页编辑器在手机上长按没有「全选」，想整段复制或替换代码非常麻烦。这个油猴脚本在编辑页加一个可拖动的悬浮按钮，点开菜单就能操作入口文件的全部代码。
 

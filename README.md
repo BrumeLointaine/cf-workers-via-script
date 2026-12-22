@@ -6,7 +6,9 @@ Cloudflare Workers 网页编辑器在手机上长按没有「全选」，想整�
 
 打开脚本直链，按浏览器提示安装：
 
-https://raw.githubusercontent.com/BrumeLointaine/cloudflare-workers-via-script/main/cloudflare-workers-via-script.user.js
+https://raw.githubusercontent.com/BrumeLointaine/cf-workers-via-script/main/cf-workers-via-script.user.js
+
+Via 浏览器用户：把脚本内容复制到 Via 设置 → 脚本中新建并开启，匹配域名填 `dash.cloudflare.com`。
 
 ## 功能
 

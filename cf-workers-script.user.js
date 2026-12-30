@@ -32,8 +32,6 @@
   var parentAlive = false;
   var frameStartedAt = Date.now();
 
-  // 油猴存储优先（父页面和 iframe 共用、且不落在站点 localStorage 里），
-  // 不支持时退回 localStorage。只存字符串。
   function storageGet(key) {
     try {
       if (typeof GM_getValue === 'function') {
@@ -71,7 +69,6 @@
 
   function copyBytes(b) {
     if (ArrayBuffer.isView(b)) {
-      // 按字节复制，DataView / 非 Uint8 视图也不会丢数据
       return new Uint8Array(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
     }
     if (b instanceof ArrayBuffer) return new Uint8Array(new Uint8Array(b));
@@ -105,8 +102,6 @@
     return captured.ready ? entryFile(captured.files) : null;
   }
 
-  // 当前编辑页的标识（Worker 名 + 环境）。切到别的 Worker/环境后，
-  // 旧通道捕获作废，避免把代码写进上一个 Worker。
   function editPathKey() {
     var m = String(location.pathname || '').match(/workers\/services\/edit\/([^/]+)\/([^/]+)/);
     return m ? m[1] + '/' + m[2] : '';
@@ -125,7 +120,6 @@
     captured.lastEcho = null;
   }
 
-  // 通道可用性统一检查：没捕获、已切走、没入口文件都给出明确提示。
   function ensureChannel(announce) {
     if (captured.ready && captured.pathKey) {
       var key = editPathKey();
@@ -142,7 +136,6 @@
     return true;
   }
 
-  // 先精确匹配路径，后缀匹配只在唯一时才用，避免同名文件串话。
   function findFileMatch(files, rawPath, rel) {
     var i, suffix = [];
     for (i = 0; i < files.length; i++) {
@@ -225,7 +218,6 @@
           var bridgeChannel = new OrigMC();
           var ourSide = bridgeChannel.port1;
           var editorSide = bridgeChannel.port2;
-          // 先换 port2，换不成就不挂桥接监听，避免消息被重复转发
           Object.defineProperty(mc, 'port2', {
             configurable: true,
             get: function () { return editorSide; }
@@ -259,8 +251,6 @@
     return mc;
   }
 
-  // 只桥接可能属于编辑器的通道：iframe 里不劫持（通道是父页面建的），
-  // dash 里也只在 Workers/Pages 相关路径下劫持，不碰其他页面功能。
   function shouldHookChannel() {
     if (!isTopFrame) return false;
     if (location.hostname !== 'dash.cloudflare.com') return true;
@@ -318,7 +308,6 @@
     } catch (e) { return false; }
   }
 
-  // 统一复制：GM_setClipboard 最可靠，失败再降级到 clipboard API / execCommand。
   function copyText(text, done, restoreEl) {
     done = done || function (ok) {
       note(ok ? '已复制（' + text.length + ' 字符）' : '复制失败，长按文本手动复制');
@@ -348,7 +337,6 @@
     });
   }
 
-  // 替换/清空前把旧代码存一份（只留最近一次），菜单「恢复上次」可还原。
   var BACKUP_KEY = 'cfw-last-backup';
   function saveBackup(oldText, name, entrypoint) {
     if (typeof oldText !== 'string') return false;
@@ -369,7 +357,6 @@
       return data && typeof data.text === 'string' ? data : null;
     } catch (e) { return null; }
   }
-  // 返回拼在结果提示后面的备份说明
   function backupCurrent(root) {
     var oldText = null, name = '', entrypoint = '';
     if (root) {
@@ -511,7 +498,6 @@
         var dom = typeof ed.getDomNode === 'function' ? ed.getDomNode() : null;
         if (dom && (dom === root || root.contains(dom) || dom.contains(root))) return ed;
       }
-      // 只有一个编辑器时才敢兜底；多个又对不上号，宁可不用也不能改错
       return editors.length === 1 ? editors[0] : null;
     } catch (e) {
       return null;
@@ -604,7 +590,6 @@
       try { ok = document.execCommand('copy'); } catch (e) {}
       note(ok ? '已全选并复制，去别处粘贴验证一下' : '已全选，复制可能没成功，长按选区试试复制');
     };
-    // 合成 Ctrl+A 需要等编辑器处理完选区再复制
     if (how === 'key') setTimeout(tryCopy, 120);
     else tryCopy();
   }
@@ -656,8 +641,6 @@
     } catch (e) {}
 
     setTimeout(function () {
-      // 能读到编辑器全文就按全文核对；读不到才看可见区首行，
-      // 不再拿最后一行判断（长代码最后一行根本不在屏幕上）。
       var current = editorValue(ed);
       if (current === text) {
         note('已替换全部代码（' + text.length + ' 字符）' + suffix + '，检查无误再部署');
@@ -710,7 +693,6 @@
 
   var sheetEscHandler = null;
 
-  // mode: 'paste'（全选/清空框/粘贴）、'view' / 'restore'（全选/复制）
   function openCodeSheet(root, preset, titleText, autoSelect, mode, hint) {
     closeCodeSheet();
     var theme = sheetTheme();
@@ -858,7 +840,6 @@
       } else if (mode === 'paste' && !ta.value) {
         ta.focus();
       }
-      // 框里已有代码时不自动聚焦，免得键盘盖住确认按钮
     }, 60);
   }
 
@@ -1158,7 +1139,6 @@
       if (drag && drag.moved) saveFabPos();
       drag = null;
     });
-    // 键盘 Enter/空格触发的 click 没有 pointer 事件，detail 为 0
     fab.addEventListener('click', function (e) {
       if (e.detail === 0) setMenuOpen(!menuOpen);
     });
@@ -1177,8 +1157,6 @@
     var root = findEditorRoot();
     var frame = root ? null : findQuickEditIframe();
     var inEditor = !!root || !!frame;
-    // 父页面和 iframe 都注入时只留父页面那个悬浮球；
-    // iframe 里等不到父页面信号（父页面没注入）才自己显示兜底。
     var show = inEditor &&
       (isTopFrame || (!parentAlive && Date.now() - frameStartedAt > 1800));
     if (captured.ready) ensureChannel(false);

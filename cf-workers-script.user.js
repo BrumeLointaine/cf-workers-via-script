@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CF Workers Script
 // @namespace    https://github.com/BrumeLointaine
-// @version      2.3.6
-// @description  手机上全选、复制、替换、清空 Cloudflare Workers 编辑器代码，支持 Via 浏览器，可拖动悬浮按钮
+// @version      2.4.0
+// @description  手机上全选、复制、粘贴替换、清空、恢复上次 Cloudflare Workers 编辑器代码，支持 Via 浏览器，可拖动悬浮按钮
 // @author       BrumeLointaine
 // @license      MIT
 // @match        https://dash.cloudflare.com/*
@@ -11,6 +11,8 @@
 // @match        https://*.quick-edit-cny.pages.dev/*
 // @grant        unsafeWindow
 // @grant        GM_setClipboard
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @homepageURL  https://github.com/BrumeLointaine/cf-workers-via-script
 // @supportURL   https://github.com/BrumeLointaine/cf-workers-via-script/issues
 // @downloadURL  https://raw.githubusercontent.com/BrumeLointaine/cf-workers-via-script/main/cf-workers-script.user.js
@@ -25,6 +27,31 @@
   var lastFocusedRoot = null;
   var toolbar = null;
   var toolbarButtons = {};
+  var isTopFrame = true;
+  try { isTopFrame = window.self === window.top; } catch (e) { isTopFrame = false; }
+  var parentAlive = false;
+  var frameStartedAt = Date.now();
+
+  // 油猴存储优先（父页面和 iframe 共用、且不落在站点 localStorage 里），
+  // 不支持时退回 localStorage。只存字符串。
+  function storageGet(key) {
+    try {
+      if (typeof GM_getValue === 'function') {
+        var v = GM_getValue(key, null);
+        if (typeof v === 'string' && v) return v;
+      }
+    } catch (e) {}
+    try { return localStorage.getItem(key); } catch (e) { return null; }
+  }
+  function storageSet(key, value) {
+    try {
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(key, value);
+        return true;
+      }
+    } catch (e) {}
+    try { localStorage.setItem(key, value); return true; } catch (e) { return false; }
+  }
 
   var captured = {
     port: null,
@@ -34,17 +61,21 @@
     files: null,
     ready: false,
     inject: null,
-    lastEcho: null
+    lastEcho: null,
+    entryPath: '',
+    pathKey: '',
+    sendSeq: 0
   };
   var OrigMC = null;
   var bridges = (typeof WeakMap !== 'undefined') ? new WeakMap() : null;
 
   function copyBytes(b) {
-
-    if (ArrayBuffer.isView(b)) return new Uint8Array(b);
-    if (b && typeof b === 'object' && typeof b.byteLength === 'number') {
-      return new Uint8Array(new Uint8Array(b));
+    if (ArrayBuffer.isView(b)) {
+      // 按字节复制，DataView / 非 Uint8 视图也不会丢数据
+      return new Uint8Array(new Uint8Array(b.buffer, b.byteOffset, b.byteLength));
     }
+    if (b instanceof ArrayBuffer) return new Uint8Array(new Uint8Array(b));
+    if (Array.isArray(b)) return Uint8Array.from(b);
     if (typeof b === 'string') return new TextEncoder().encode(b);
     return new Uint8Array(0);
   }
@@ -70,6 +101,59 @@
     return files[0];
   }
 
+  function currentEntry() {
+    return captured.ready ? entryFile(captured.files) : null;
+  }
+
+  // 当前编辑页的标识（Worker 名 + 环境）。切到别的 Worker/环境后，
+  // 旧通道捕获作废，避免把代码写进上一个 Worker。
+  function editPathKey() {
+    var m = String(location.pathname || '').match(/workers\/services\/edit\/([^/]+)\/([^/]+)/);
+    return m ? m[1] + '/' + m[2] : '';
+  }
+
+  function clearCaptured() {
+    captured.ready = false;
+    captured.port = null;
+    captured.send = null;
+    captured.inject = null;
+    captured.files = [];
+    captured.name = '';
+    captured.entrypoint = '';
+    captured.entryPath = '';
+    captured.pathKey = '';
+    captured.lastEcho = null;
+  }
+
+  // 通道可用性统一检查：没捕获、已切走、没入口文件都给出明确提示。
+  function ensureChannel(announce) {
+    if (captured.ready && captured.pathKey) {
+      var key = editPathKey();
+      if (key && key !== captured.pathKey) clearCaptured();
+    }
+    if (!captured.ready || !captured.send) {
+      if (announce !== false) note(channelStatus());
+      return false;
+    }
+    if (!currentEntry()) {
+      if (announce !== false) note('已捕获通道但没找到入口文件，退出编辑页重新进入再试');
+      return false;
+    }
+    return true;
+  }
+
+  // 先精确匹配路径，后缀匹配只在唯一时才用，避免同名文件串话。
+  function findFileMatch(files, rawPath, rel) {
+    var i, suffix = [];
+    for (i = 0; i < files.length; i++) {
+      if (files[i].path === rawPath || files[i].path === rel) return files[i];
+    }
+    for (i = 0; i < files.length; i++) {
+      if (rel && files[i].path.endsWith('/' + rel)) suffix.push(files[i]);
+    }
+    return suffix.length === 1 ? suffix[0] : null;
+  }
+
   function captureOutgoing(port, origSend, msg) {
     if (!msg || msg.type !== 'WorkerLoaded' || !msg.body) return;
     captured.port = port;
@@ -79,6 +163,10 @@
     captured.name = msg.body.name || '';
     captured.entrypoint = msg.body.entrypoint || '';
     captured.files = copyFiles(msg.body.files);
+    var entry = entryFile(captured.files);
+    captured.entryPath = entry ? entry.path : captured.entrypoint;
+    captured.pathKey = editPathKey();
+    captured.lastEcho = null;
     captured.ready = true;
   }
 
@@ -90,19 +178,33 @@
       if (captured.name && rel.indexOf(captured.name + '/') === 0) {
         rel = rel.slice(captured.name.length + 1);
       }
-      var found = null;
-      captured.files.forEach(function (f) {
-        if (f.path === body.path || f.path === rel || f.path.endsWith('/' + rel)) found = f;
-      });
+      var found = findFileMatch(captured.files, body.path, rel);
       if (found) found.contents = copyBytes(body.contents);
-      else captured.files.push({ path: rel, contents: copyBytes(body.contents) });
+      else {
+        found = { path: rel, contents: copyBytes(body.contents) };
+        captured.files.push(found);
+      }
+      if (found === currentEntry() || rel === captured.entryPath ||
+          rel.endsWith('/' + captured.entrypoint)) {
+        captured.entryPath = rel;
+      }
       captured.lastEcho = { path: rel, text: decodeBytes(body.contents), time: Date.now() };
     } else if (msg.type === 'DeleteFile') {
-      captured.files = captured.files.filter(function (f) {
-        return f.path !== body.path && !f.path.endsWith('/' + String(body.path || '').replace(/^\//, ''));
-      });
+      var delRel = String(body.path || '').replace(/^\//, '');
+      if (captured.name && delRel.indexOf(captured.name + '/') === 0) {
+        delRel = delRel.slice(captured.name.length + 1);
+      }
+      var victim = findFileMatch(captured.files, body.path, delRel);
+      if (victim) {
+        captured.files = captured.files.filter(function (f) { return f !== victim; });
+      }
     } else if (msg.type === 'SetEntryPoint' && body.path) {
-      captured.entrypoint = String(body.path).replace(/^\//, '').split('/').pop();
+      var ep = String(body.path).replace(/^\//, '');
+      if (captured.name && ep.indexOf(captured.name + '/') === 0) {
+        ep = ep.slice(captured.name.length + 1);
+      }
+      captured.entrypoint = ep.split('/').pop();
+      captured.entryPath = ep;
     }
   }
 
@@ -123,19 +225,26 @@
           var bridgeChannel = new OrigMC();
           var ourSide = bridgeChannel.port1;
           var editorSide = bridgeChannel.port2;
-          real2.addEventListener('message', function (e) {
-            try { ourSide.postMessage(e.data); } catch (err) {}
-          });
-          ourSide.addEventListener('message', function (e) {
-            try { captureIncoming(real1, e.data); } catch (err) {}
-            try { real2.postMessage(e.data); } catch (err) {}
-          });
-          real2.start();
-          ourSide.start();
+          // 先换 port2，换不成就不挂桥接监听，避免消息被重复转发
           Object.defineProperty(mc, 'port2', {
             configurable: true,
             get: function () { return editorSide; }
           });
+          var forward = function (port, e) {
+            try {
+              var ports = e.ports && e.ports.length ? Array.prototype.slice.call(e.ports) : undefined;
+              port.postMessage(e.data, ports);
+            } catch (err) {
+              try { port.postMessage(e.data); } catch (err2) {}
+            }
+          };
+          real2.addEventListener('message', function (e) { forward(ourSide, e); });
+          ourSide.addEventListener('message', function (e) {
+            try { captureIncoming(real1, e.data); } catch (err) {}
+            forward(real2, e);
+          });
+          real2.start();
+          ourSide.start();
           bridges.set(real1, {
             inject: function (msg) { real2.postMessage(msg); }
           });
@@ -150,12 +259,25 @@
     return mc;
   }
 
+  // 只桥接可能属于编辑器的通道：iframe 里不劫持（通道是父页面建的），
+  // dash 里也只在 Workers/Pages 相关路径下劫持，不碰其他页面功能。
+  function shouldHookChannel() {
+    if (!isTopFrame) return false;
+    if (location.hostname !== 'dash.cloudflare.com') return true;
+    var p = location.pathname || '';
+    return p.indexOf('/workers/') !== -1 || p.indexOf('/pages/') !== -1 ||
+      p.indexOf('quick-edit') !== -1;
+  }
+
   (function installChannelHook() {
     try {
       OrigMC = pageWindow.MessageChannel;
       if (!OrigMC || pageWindow.__cfwMcHooked) return;
       pageWindow.__cfwMcHooked = true;
-      var Patched = function () { return hookChannel(new OrigMC()); };
+      var Patched = function () {
+        var mc = new OrigMC();
+        return shouldHookChannel() ? hookChannel(mc) : mc;
+      };
       Patched.prototype = OrigMC.prototype;
       pageWindow.MessageChannel = Patched;
     } catch (e) {}
@@ -171,21 +293,13 @@
       captured.files.length + ' 个文件）';
   }
 
-  function channelCopy() {
-    if (!captured.ready) { note(channelStatus()); return; }
-    var text = decodeBytes(entryFile(captured.files).contents);
-    function done(ok) {
-      note(ok ? '已复制全部代码（' + text.length + ' 字符）' : '复制失败');
-    }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(legacyCopyText(text)); });
-    } else {
-      done(legacyCopyText(text));
-    }
-  }
-
-  function legacyCopyText(text) {
+  function legacyCopyText(text, restoreEl) {
+    var selStart = null, selEnd = null;
     try {
+      if (restoreEl && typeof restoreEl.selectionStart === 'number') {
+        selStart = restoreEl.selectionStart;
+        selEnd = restoreEl.selectionEnd;
+      }
       var ta = document.createElement('textarea');
       ta.value = text;
       ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
@@ -194,62 +308,158 @@
       ta.setSelectionRange(0, text.length);
       var ok = document.execCommand('copy');
       ta.remove();
+      if (restoreEl) {
+        restoreEl.focus();
+        if (selStart !== null) {
+          try { restoreEl.setSelectionRange(selStart, selEnd); } catch (e) {}
+        }
+      }
       return ok;
     } catch (e) { return false; }
   }
 
-  function channelSendFiles(files, label, expectText) {
-    captured.lastEcho = null;
-    captured.send({
-      type: 'WorkerLoaded',
-      body: { name: captured.name, entrypoint: captured.entrypoint, files: copyFiles(files) }
-    });
-    if (captured.inject) {
+  // 统一复制：GM_setClipboard 最可靠，失败再降级到 clipboard API / execCommand。
+  function copyText(text, done, restoreEl) {
+    done = done || function (ok) {
+      note(ok ? '已复制（' + text.length + ' 字符）' : '复制失败，长按文本手动复制');
+    };
+    try {
+      if (typeof GM_setClipboard === 'function') {
+        GM_setClipboard(text, 'text');
+        done(true);
+        return;
+      }
+    } catch (e) {}
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { done(true); },
+        function () { done(legacyCopyText(text, restoreEl)); }
+      );
+    } else {
+      done(legacyCopyText(text, restoreEl));
+    }
+  }
 
-      setTimeout(function () {
+  function channelCopy() {
+    if (!ensureChannel()) return;
+    var text = decodeBytes(currentEntry().contents);
+    copyText(text, function (ok) {
+      note(ok ? '已复制全部代码（' + text.length + ' 字符）' : '复制失败');
+    });
+  }
+
+  // 替换/清空前把旧代码存一份（只留最近一次），菜单「恢复上次」可还原。
+  var BACKUP_KEY = 'cfw-last-backup';
+  function saveBackup(oldText, name, entrypoint) {
+    if (typeof oldText !== 'string') return false;
+    try {
+      return storageSet(BACKUP_KEY, JSON.stringify({
+        text: oldText,
+        name: name || '',
+        entrypoint: entrypoint || '',
+        time: Date.now()
+      }));
+    } catch (e) { return false; }
+  }
+  function loadBackup() {
+    try {
+      var raw = storageGet(BACKUP_KEY);
+      if (!raw) return null;
+      var data = JSON.parse(raw);
+      return data && typeof data.text === 'string' ? data : null;
+    } catch (e) { return null; }
+  }
+  // 返回拼在结果提示后面的备份说明
+  function backupCurrent(root) {
+    var oldText = null, name = '', entrypoint = '';
+    if (root) {
+      var ed = monacoEditor(root);
+      if (ed && typeof ed.getValue === 'function') {
+        try { oldText = ed.getValue(); } catch (e) {}
+      }
+      name = captured.name || '当前编辑器';
+      entrypoint = captured.entrypoint || '';
+    } else if (currentEntry()) {
+      oldText = decodeBytes(currentEntry().contents);
+      name = captured.name;
+      entrypoint = captured.entrypoint;
+    }
+    if (oldText === null) return '（旧代码没能备份）';
+    return saveBackup(oldText, name, entrypoint)
+      ? '，旧代码已备份（菜单可恢复上次）'
+      : '（旧代码备份失败）';
+  }
+
+  function echoMatches(expectText) {
+    var echo = captured.lastEcho;
+    if (!echo || echo.text !== expectText) return false;
+    return !captured.entrypoint || echo.path === captured.entryPath ||
+      echo.path === captured.entrypoint ||
+      echo.path.endsWith('/' + captured.entrypoint);
+  }
+
+  function channelSendFiles(files, label, expectText) {
+    var seq = ++captured.sendSeq;
+    captured.lastEcho = null;
+    try {
+      captured.send({
+        type: 'WorkerLoaded',
+        body: { name: captured.name, entrypoint: captured.entrypoint, files: copyFiles(files) }
+      });
+    } catch (e) {
+      note('发送给编辑器失败，重新进入编辑页再试');
+      return;
+    }
+    note(label + '，等编辑器确认…');
+    var waited = 0;
+    var timer = setInterval(function () {
+      if (seq !== captured.sendSeq) { clearInterval(timer); return; }
+      waited += 200;
+      var confirmed = echoMatches(expectText);
+      if (!confirmed && waited < 4000) return;
+      clearInterval(timer);
+      if (captured.inject) {
         try {
           captured.inject({
             type: 'UpdateFile',
             body: {
-              path: '/' + captured.entrypoint,
+              path: '/' + String(captured.entryPath || captured.entrypoint).replace(/^\//, ''),
               contents: new TextEncoder().encode(expectText)
             }
           });
-          var entry = entryFile(captured.files);
+          var entry = currentEntry();
           if (entry) entry.contents = new TextEncoder().encode(expectText);
-          note(label + '，已通知后台更新草稿，可部署');
+          note(confirmed
+            ? label + '，编辑器已确认，可部署'
+            : label + '，已通知后台更新草稿，部署前核对编辑器内容');
         } catch (e) {
           note(label + '，通知后台失败，手动在编辑器里动一下再部署');
         }
-      }, 500);
-      return;
-    }
-    setTimeout(function () {
-      var echo = captured.lastEcho;
-      if (echo && echo.text === expectText) {
-        note(label + '，编辑器已回传确认，核对后手动部署');
       } else {
-        note(label + '，若部署按钮是灰的，手动在编辑器里动一下');
+        note(confirmed
+          ? label + '，编辑器已回传确认，核对后手动部署'
+          : label + '，若部署按钮是灰的，手动在编辑器里动一下');
       }
-    }, 3000);
+    }, 200);
   }
 
-  function channelReplace(text) {
-    if (!captured.ready) { note(channelStatus()); return; }
+  function channelReplace(text, backupNote) {
+    if (!ensureChannel()) return;
     var files = copyFiles(captured.files);
     entryFile(files).contents = new TextEncoder().encode(text);
-    channelSendFiles(files, '已把新代码发给编辑器（' + text.length + ' 字符）', text);
+    channelSendFiles(
+      files,
+      '已把新代码发给编辑器（' + text.length + ' 字符）' + (backupNote || ''),
+      text
+    );
   }
 
-  function channelClear() {
-    if (!captured.ready) { note(channelStatus()); return; }
+  function channelClear(backupNote) {
+    if (!ensureChannel()) return;
     var files = copyFiles(captured.files);
     entryFile(files).contents = new Uint8Array(0);
-    channelSendFiles(files, '已清空全部代码', '');
+    channelSendFiles(files, '已清空全部代码' + (backupNote || ''), '');
   }
-
-  try {
-  } catch (e) {}
 
   function visibleEditors() {
     var nodes = document.querySelectorAll('.monaco-editor');
@@ -299,9 +509,10 @@
       for (var i = 0; i < editors.length; i++) {
         var ed = editors[i];
         var dom = typeof ed.getDomNode === 'function' ? ed.getDomNode() : null;
-        if (!dom || dom === root || root.contains(dom) || dom.contains(root)) return ed;
+        if (dom && (dom === root || root.contains(dom) || dom.contains(root))) return ed;
       }
-      return editors[0] || null;
+      // 只有一个编辑器时才敢兜底；多个又对不上号，宁可不用也不能改错
+      return editors.length === 1 ? editors[0] : null;
     } catch (e) {
       return null;
     }
@@ -347,35 +558,55 @@
     return 'key';
   }
 
+  var toastTimer = null;
   function note(msg) {
-
+    try {
+      if (!document.body) return;
+      var toast = document.getElementById('cfw-toast');
+      if (!toast) {
+        toast = document.createElement('div');
+        toast.id = 'cfw-toast';
+        toast.style.cssText =
+          'position:fixed;left:50%;transform:translateX(-50%);' +
+          'bottom:calc(24px + env(safe-area-inset-bottom, 0px));z-index:2147483647;' +
+          'max-width:88vw;box-sizing:border-box;padding:10px 14px;border-radius:10px;' +
+          'background:rgba(24,24,27,.94);color:#f5f5f7;font-size:13px;line-height:1.5;' +
+          'font-family:system-ui,-apple-system,sans-serif;text-align:center;' +
+          'box-shadow:0 8px 28px rgba(0,0,0,.4);word-break:break-word;';
+        toast.addEventListener('click', function () { toast.style.display = 'none'; });
+        document.body.appendChild(toast);
+      }
+      toast.textContent = msg;
+      toast.style.display = 'block';
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(function () { toast.style.display = 'none'; },
+        msg.length > 40 ? 4500 : 2800);
+    } catch (e) {}
   }
 
   function copyAll(root) {
     var ed = monacoEditor(root);
     if (ed && typeof ed.getValue === 'function') {
       var text = ed.getValue();
-      if (typeof GM_setClipboard === 'function') {
-        GM_setClipboard(text, 'text');
-        note('已复制全部代码（' + text.length + ' 字符）');
-        return;
-      }
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(
-          function () { note('已复制全部代码（' + text.length + ' 字符）'); },
-          function () { fallbackCopy(root); }
-        );
-        return;
-      }
+      copyText(text, function (ok) {
+        if (ok) note('已复制全部代码（' + text.length + ' 字符）');
+        else fallbackCopy(root);
+      });
+      return;
     }
     fallbackCopy(root);
   }
 
   function fallbackCopy(root) {
-    selectAll(root);
-    var ok = false;
-    try { ok = document.execCommand('copy'); } catch (e) {}
-    note(ok ? '已全选并复制，去别处粘贴验证一下' : '已全选，复制可能没成功，长按选区试试复制');
+    var how = selectAll(root);
+    var tryCopy = function () {
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) {}
+      note(ok ? '已全选并复制，去别处粘贴验证一下' : '已全选，复制可能没成功，长按选区试试复制');
+    };
+    // 合成 Ctrl+A 需要等编辑器处理完选区再复制
+    if (how === 'key') setTimeout(tryCopy, 120);
+    else tryCopy();
   }
 
   function visibleText(root) {
@@ -385,21 +616,29 @@
     return out.replace(/\s+/g, '');
   }
 
-  function replaceWith(root, text) {
+  function editorValue(ed) {
+    try {
+      return ed && typeof ed.getValue === 'function' ? ed.getValue() : null;
+    } catch (e) { return null; }
+  }
+
+  function replaceWith(root, text, backupNote) {
+    var suffix = backupNote || '';
     var ed = monacoEditor(root);
     if (ed && typeof ed.setValue === 'function') {
       try {
         ed.setValue(text);
         ed.focus();
-        note('已替换全部代码（' + text.length + ' 字符），检查无误再部署');
-        return;
+        if (editorValue(ed) === text) {
+          note('已替换全部代码（' + text.length + ' 字符）' + suffix + '，检查无误再部署');
+          return;
+        }
       } catch (e) {}
     }
 
     selectAll(root);
     var t = focusEditor(root);
 
-    var pasted = false;
     try {
       var dt = new DataTransfer();
       dt.setData('text/plain', text);
@@ -414,12 +653,20 @@
         try { Object.defineProperty(ev, 'clipboardData', { get: function () { return dt; } }); } catch (e) {}
       }
       t.dispatchEvent(ev);
-      pasted = true;
     } catch (e) {}
 
-    var lastLine = text.replace(/\s+$/, '').split('\n').pop().replace(/\s+/g, '');
     setTimeout(function () {
-      var seen = lastLine && visibleText(root).indexOf(lastLine.slice(0, 60)) !== -1;
+      // 能读到编辑器全文就按全文核对；读不到才看可见区首行，
+      // 不再拿最后一行判断（长代码最后一行根本不在屏幕上）。
+      var current = editorValue(ed);
+      if (current === text) {
+        note('已替换全部代码（' + text.length + ' 字符）' + suffix + '，检查无误再部署');
+        return;
+      }
+      var firstLine = text.replace(/^\s+/, '').split('\n')[0].replace(/\s+/g, '');
+      var seen = current !== null
+        ? false
+        : firstLine && visibleText(root).indexOf(firstLine.slice(0, 60)) !== -1;
       if (!seen) {
         try {
           selectAll(root);
@@ -427,26 +674,46 @@
           document.execCommand('insertText', false, text);
         } catch (e) {}
       }
-      note('已执行替换（' + text.length + ' 字符），部署前检查首尾行');
-    }, pasted ? 150 : 0);
+      setTimeout(function () {
+        if (editorValue(ed) === text) {
+          note('已替换全部代码（' + text.length + ' 字符）' + suffix + '，检查无误再部署');
+        } else {
+          note('已执行替换（' + text.length + ' 字符）' + suffix + '，部署前务必检查首尾行');
+        }
+      }, 150);
+    }, 250);
   }
 
-  function copyText(text) {
-    function done(ok) {
-      note(ok ? '已复制（' + text.length + ' 字符）' : '复制失败，长按文本手动复制');
-    }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(
-        function () { done(true); },
-        function () { done(legacyCopyText(text)); }
-      );
-    } else {
-      done(legacyCopyText(text));
-    }
+  function sheetTheme() {
+    var dark = false;
+    try {
+      dark = !!(window.matchMedia &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches);
+    } catch (e) {}
+    return dark
+      ? { bg: '#1c1c1f', fg: '#f5f5f7', sub: '#a1a1aa', border: '#3f3f46', btnBg: '#2a2a2e', taBg: '#141416' }
+      : { bg: '#fff', fg: '#111', sub: '#666', border: '#bbb', btnBg: '#f5f5f5', taBg: '#fff' };
   }
 
-  function openCodeSheet(root, preset, titleText, autoSelect) {
+  function targetDesc(root) {
+    if (root) {
+      return captured.name
+        ? '目标：' + captured.name + ' / ' + captured.entrypoint + '（当前编辑器）'
+        : '目标：当前编辑器';
+    }
+    if (ensureChannel(false)) {
+      return '目标：' + captured.name + ' / ' + captured.entrypoint +
+        ' · 原代码 ' + decodeBytes(currentEntry().contents).length + ' 字符';
+    }
+    return channelStatus();
+  }
+
+  var sheetEscHandler = null;
+
+  // mode: 'paste'（全选/清空框/粘贴）、'view' / 'restore'（全选/复制）
+  function openCodeSheet(root, preset, titleText, autoSelect, mode, hint) {
     closeCodeSheet();
+    var theme = sheetTheme();
     var mask = document.createElement('div');
     mask.id = 'cfw-mask';
     mask.style.cssText =
@@ -456,7 +723,9 @@
 
     var box = document.createElement('div');
     box.style.cssText =
-      'background:#fff;color:#111;border-radius:14px;padding:16px;width:100%;max-width:560px;box-sizing:border-box;' +
+      'background:' + theme.bg + ';color:' + theme.fg + ';border-radius:14px;padding:16px;' +
+      'width:100%;max-width:560px;box-sizing:border-box;' +
+      'max-height:calc(100vh - 28px);max-height:calc(100dvh - 28px);overflow-y:auto;' +
       'box-shadow:0 12px 40px rgba(0,0,0,.35);';
 
     var title = document.createElement('div');
@@ -464,23 +733,26 @@
     title.style.cssText = 'font-size:15px;font-weight:600;margin-bottom:4px;';
 
     var status = document.createElement('div');
-    status.style.cssText = 'font-size:12px;color:#666;margin-bottom:10px;';
+    status.style.cssText = 'font-size:12px;color:' + theme.sub + ';margin-bottom:10px;line-height:1.5;word-break:break-word;';
 
     var ta = document.createElement('textarea');
-    ta.placeholder = '长按这里粘贴新代码';
+    ta.placeholder = mode === 'paste' ? '长按这里粘贴新代码，或点下面「粘贴」' : '';
     ta.value = preset || '';
     ta.spellcheck = false;
-
     ta.style.cssText =
-      'width:100%;height:40vh;box-sizing:border-box;font-size:16px;line-height:1.45;' +
-      'border:1px solid #bbb;border-radius:8px;padding:10px;' +
+      'width:100%;height:38vh;height:38dvh;min-height:150px;box-sizing:border-box;' +
+      'font-size:16px;line-height:1.45;background:' + theme.taBg + ';color:' + theme.fg + ';' +
+      'border:1px solid ' + theme.border + ';border-radius:8px;padding:10px;' +
       'font-family:ui-monospace,Menlo,Consolas,monospace;';
 
+    var baseDesc = targetDesc(root);
     function refreshStatus() {
-      status.textContent = '当前 ' + ta.value.length + ' 字符 · 确认替换后部署前请核对';
+      status.textContent = baseDesc + ' · 框里 ' + ta.value.length + ' 字符';
     }
+    function statusMsg(msg) { status.textContent = msg; }
     ta.addEventListener('input', refreshStatus);
     refreshStatus();
+    if (hint) statusMsg(hint);
 
     function row() {
       var r = document.createElement('div');
@@ -492,7 +764,8 @@
       b.textContent = text;
       b.style.cssText = primary
         ? 'flex:2;padding:12px;font-size:15px;border:0;border-radius:8px;background:#f6821f;color:#fff;font-weight:600;'
-        : 'flex:1;padding:12px;font-size:15px;border:1px solid #bbb;border-radius:8px;background:#f5f5f5;color:#111;';
+        : 'flex:1;padding:12px;font-size:15px;border:1px solid ' + theme.border +
+          ';border-radius:8px;background:' + theme.btnBg + ';color:' + theme.fg + ';';
       b.addEventListener('click', handler);
       return b;
     }
@@ -502,18 +775,68 @@
       ta.focus();
       ta.select();
       try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
-      note('已全选（' + ta.value.length + ' 字符）');
+      statusMsg('已全选（' + ta.value.length + ' 字符）');
     }));
-    row1.appendChild(btn('复制', false, function () { copyText(ta.value); }));
+    if (mode === 'paste') {
+      row1.appendChild(btn('清空框', false, function () {
+        ta.value = '';
+        refreshStatus();
+        ta.focus();
+      }));
+      row1.appendChild(btn('粘贴', false, function () {
+        if (!(navigator.clipboard && navigator.clipboard.readText)) {
+          statusMsg('浏览器不让脚本读剪贴板，长按文本框选「粘贴」');
+          ta.focus();
+          return;
+        }
+        navigator.clipboard.readText().then(
+          function (text) {
+            if (!text) {
+              statusMsg('剪贴板是空的，先去复制新代码');
+              return;
+            }
+            ta.value = text;
+            refreshStatus();
+            statusMsg('已粘贴（' + text.length + ' 字符），核对目标和首尾行再确认替换');
+          },
+          function () {
+            statusMsg('没读到剪贴板（浏览器没给权限），长按文本框选「粘贴」');
+            ta.focus();
+          }
+        );
+      }));
+    } else {
+      row1.appendChild(btn('复制', false, function () {
+        copyText(ta.value, null, ta);
+      }));
+    }
 
     var row2 = row();
+    row2.style.cssText += 'position:sticky;bottom:0;background:' + theme.bg + ';padding:10px 0 2px;';
     row2.appendChild(btn('取消', false, closeCodeSheet));
-    row2.appendChild(btn('确认替换', true, function () {
+    row2.appendChild(btn(mode === 'restore' ? '确认恢复' : '确认替换', true, function () {
       var text = ta.value;
-      if (!text.trim()) { note('框里还没有代码'); return; }
+      if (!text.trim() && mode !== 'restore') {
+        statusMsg('框里还没有代码，先粘贴新代码');
+        ta.focus();
+        return;
+      }
+      if (!root && !ensureChannel()) {
+        statusMsg(channelStatus());
+        return;
+      }
+      var oldText = root
+        ? editorValue(monacoEditor(root))
+        : decodeBytes(currentEntry().contents);
+      if (oldText !== null && text === oldText) {
+        closeCodeSheet();
+        note('和当前代码一样，没有替换');
+        return;
+      }
+      var backupNote = backupCurrent(root);
       closeCodeSheet();
-      if (root) replaceWith(root, text);
-      else channelReplace(text);
+      if (root) replaceWith(root, text, backupNote);
+      else channelReplace(text, backupNote);
     }));
 
     box.appendChild(title);
@@ -524,46 +847,89 @@
     mask.appendChild(box);
     mask.addEventListener('click', function (e) { if (e.target === mask) closeCodeSheet(); });
     document.body.appendChild(mask);
+    sheetEscHandler = function (e) { if (e.key === 'Escape') closeCodeSheet(); };
+    document.addEventListener('keydown', sheetEscHandler);
 
     setTimeout(function () {
-      ta.focus();
       if (autoSelect) {
+        ta.focus();
         ta.select();
         try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
+      } else if (mode === 'paste' && !ta.value) {
+        ta.focus();
       }
+      // 框里已有代码时不自动聚焦，免得键盘盖住确认按钮
     }, 60);
   }
 
   function closeCodeSheet() {
     var m = document.getElementById('cfw-mask');
     if (m) m.remove();
+    if (sheetEscHandler) {
+      document.removeEventListener('keydown', sheetEscHandler);
+      sheetEscHandler = null;
+    }
   }
 
   function pasteReplace(root) {
-
     if (navigator.clipboard && navigator.clipboard.readText) {
       navigator.clipboard.readText().then(
-        function (text) { openCodeSheet(root, text || '', '粘贴替换', false); },
-        function () { openCodeSheet(root, '', '粘贴替换', false); }
+        function (text) {
+          openCodeSheet(root, text || '', '粘贴替换', false, 'paste',
+            text ? '' : '剪贴板是空的，先去复制新代码，或长按文本框粘贴');
+        },
+        function () {
+          openCodeSheet(root, '', '粘贴替换', false, 'paste',
+            '没读到剪贴板，点「粘贴」重试，或长按文本框粘贴');
+        }
       );
     } else {
-      openCodeSheet(root, '', '粘贴替换', false);
+      openCodeSheet(root, '', '粘贴替换', false, 'paste',
+        '浏览器不让脚本读剪贴板，长按文本框粘贴');
     }
   }
 
-  function clearEditor(root) {
+  function restoreLast(root) {
+    var backup = loadBackup();
+    if (!backup) {
+      note('还没有备份，替换或清空过一次之后才有可恢复的旧代码');
+      return;
+    }
+    var when = '';
+    try { when = new Date(backup.time).toLocaleString(); } catch (e) {}
+    var hint = '备份于 ' + when +
+      (backup.name ? ' · ' + backup.name : '') +
+      (backup.entrypoint ? ' / ' + backup.entrypoint : '') +
+      ' · ' + backup.text.length + ' 字符。确认恢复前，当前代码也会先备份。';
+    openCodeSheet(root, backup.text, '恢复上次代码', false, 'restore', hint);
+  }
+
+  function clearEditor(root, backupNote) {
+    var suffix = backupNote || '';
     var ed = monacoEditor(root);
     if (ed && typeof ed.setValue === 'function') {
-      try { ed.setValue(''); ed.focus(); note('已清空全部代码'); return; } catch (e) {}
+      try {
+        ed.setValue('');
+        ed.focus();
+        if (editorValue(ed) === '') {
+          note('已清空全部代码' + suffix);
+          return;
+        }
+      } catch (e) {}
     }
     selectAll(root);
     sendKey(root, 'Delete', 'Delete', 46, false);
-    note('已清空全部代码');
+    setTimeout(function () {
+      note(editorValue(ed) === ''
+        ? '已清空全部代码' + suffix
+        : '已执行清空' + suffix + '，检查编辑器是否真的空了');
+    }, 200);
   }
 
   function confirmClear(root) {
-    if (!root && !captured.ready) { note(channelStatus()); return; }
+    if (!root && !ensureChannel()) return;
     closeCodeSheet();
+    var theme = sheetTheme();
     var mask = document.createElement('div');
     mask.id = 'cfw-mask';
     mask.style.cssText =
@@ -572,27 +938,31 @@
       'font-family:system-ui,-apple-system,sans-serif;';
     var box = document.createElement('div');
     box.style.cssText =
-      'background:#fff;color:#111;border-radius:14px;padding:18px;width:100%;max-width:420px;box-sizing:border-box;' +
+      'background:' + theme.bg + ';color:' + theme.fg + ';border-radius:14px;padding:18px;' +
+      'width:100%;max-width:420px;box-sizing:border-box;max-height:calc(100dvh - 28px);overflow-y:auto;' +
       'box-shadow:0 12px 40px rgba(0,0,0,.35);';
     var title = document.createElement('div');
     title.textContent = '清空全部代码？';
     title.style.cssText = 'font-size:16px;font-weight:600;margin-bottom:8px;';
     var desc = document.createElement('div');
-    desc.textContent = '入口文件的代码会被全部清空。还没部署的话，刷新编辑页能回到已部署的版本。';
-    desc.style.cssText = 'font-size:13px;line-height:1.6;color:#555;';
+    desc.textContent = targetDesc(root) +
+      '。入口文件会被全部清空，清空前会自动备份，菜单「恢复上次」可还原。清空后不要直接部署。';
+    desc.style.cssText = 'font-size:13px;line-height:1.6;color:' + theme.sub + ';';
     var row = document.createElement('div');
     row.style.cssText = 'display:flex;gap:10px;margin-top:16px;';
     var cancel = document.createElement('button');
     cancel.textContent = '取消';
-    cancel.style.cssText = 'flex:1;padding:12px;font-size:15px;border:1px solid #bbb;border-radius:8px;background:#f5f5f5;color:#111;';
+    cancel.style.cssText = 'flex:1;padding:12px;font-size:15px;border:1px solid ' + theme.border +
+      ';border-radius:8px;background:' + theme.btnBg + ';color:' + theme.fg + ';';
     cancel.addEventListener('click', closeCodeSheet);
     var ok = document.createElement('button');
     ok.textContent = '确认清空';
     ok.style.cssText = 'flex:1;padding:12px;font-size:15px;border:0;border-radius:8px;background:#d92d20;color:#fff;font-weight:600;';
     ok.addEventListener('click', function () {
+      var backupNote = backupCurrent(root);
       closeCodeSheet();
-      if (root) clearEditor(root);
-      else channelClear();
+      if (root) clearEditor(root, backupNote);
+      else channelClear(backupNote);
     });
     row.appendChild(cancel);
     row.appendChild(ok);
@@ -602,6 +972,8 @@
     mask.appendChild(box);
     mask.addEventListener('click', function (e) { if (e.target === mask) closeCodeSheet(); });
     document.body.appendChild(mask);
+    sheetEscHandler = function (e) { if (e.key === 'Escape') closeCodeSheet(); };
+    document.addEventListener('keydown', sheetEscHandler);
   }
 
   function selectAllView(root) {
@@ -610,18 +982,25 @@
       note('已全选');
       return;
     }
-    if (!captured.ready) { note(channelStatus()); return; }
-    var text = decodeBytes(entryFile(captured.files).contents);
-    openCodeSheet(null, text, '全选查看（可编辑，改完可直接替换）', true);
+    if (!ensureChannel()) return;
+    var text = decodeBytes(currentEntry().contents);
+    openCodeSheet(null, text, '全选查看（可编辑，改完可直接替换）', true, 'view');
   }
 
   function findQuickEditIframe() {
     var frames = document.querySelectorAll('iframe');
     for (var i = 0; i < frames.length; i++) {
       var src = frames[i].getAttribute('src') || '';
-      if (src.indexOf('quick-edit') !== -1 || src.indexOf('devprod.cloudflare.dev') !== -1) {
-        return frames[i];
+      if (src.indexOf('quick-edit') === -1 && src.indexOf('devprod.cloudflare.dev') === -1) {
+        continue;
       }
+      var r = frames[i].getBoundingClientRect();
+      if (r.width <= 80 || r.height <= 80) continue;
+      try {
+        var cs = window.getComputedStyle(frames[i]);
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      } catch (e) {}
+      return frames[i];
     }
     return null;
   }
@@ -632,7 +1011,7 @@
 
   function loadFabPos() {
     try {
-      var raw = localStorage.getItem('cfw-fab-pos');
+      var raw = storageGet('cfw-fab-pos');
       if (raw) {
         var pos = JSON.parse(raw);
         if (typeof pos.x === 'number' && typeof pos.y === 'number') return pos;
@@ -642,7 +1021,7 @@
   }
 
   function saveFabPos() {
-    try { localStorage.setItem('cfw-fab-pos', JSON.stringify(fabPos)); } catch (e) {}
+    storageSet('cfw-fab-pos', JSON.stringify(fabPos));
   }
 
   function clampFabPos() {
@@ -719,11 +1098,13 @@
         copyAll(root);
       }),
       paste: makeMenuItem('粘贴替换', pasteReplace),
+      restore: makeMenuItem('恢复上次', restoreLast),
       clear: makeMenuItem('清空', confirmClear, true)
     };
     menuPanel.appendChild(toolbarButtons.select);
     menuPanel.appendChild(toolbarButtons.copy);
     menuPanel.appendChild(toolbarButtons.paste);
+    menuPanel.appendChild(toolbarButtons.restore);
     menuPanel.appendChild(toolbarButtons.clear);
 
     var fab = document.createElement('button');
@@ -773,18 +1154,19 @@
       }
     }
     fab.addEventListener('pointerup', endDrag);
-    fab.addEventListener('pointercancel', function () { drag = null; });
+    fab.addEventListener('pointercancel', function () {
+      if (drag && drag.moved) saveFabPos();
+      drag = null;
+    });
+    // 键盘 Enter/空格触发的 click 没有 pointer 事件，detail 为 0
+    fab.addEventListener('click', function (e) {
+      if (e.detail === 0) setMenuOpen(!menuOpen);
+    });
 
     toolbar.appendChild(menuPanel);
     toolbar.appendChild(fab);
     document.body.appendChild(toolbar);
     applyFabPos();
-  }
-
-  function isEditorContext(root) {
-    if (root) return true;
-
-    return !!findQuickEditIframe();
   }
 
   function refresh() {
@@ -793,14 +1175,19 @@
       document.body.appendChild(toolbar);
     }
     var root = findEditorRoot();
-    var show = isEditorContext(root);
-    if (!show && captured.ready && !root) {
-
-      captured.ready = false;
-      captured.port = null;
-      captured.send = null;
-      captured.inject = null;
-      captured.files = [];
+    var frame = root ? null : findQuickEditIframe();
+    var inEditor = !!root || !!frame;
+    // 父页面和 iframe 都注入时只留父页面那个悬浮球；
+    // iframe 里等不到父页面信号（父页面没注入）才自己显示兜底。
+    var show = inEditor &&
+      (isTopFrame || (!parentAlive && Date.now() - frameStartedAt > 1800));
+    if (captured.ready) ensureChannel(false);
+    if (!inEditor && captured.ready && !root) clearCaptured();
+    if (isTopFrame && frame && frame.contentWindow) {
+      try {
+        var origin = new URL(frame.getAttribute('src') || '', location.href).origin;
+        frame.contentWindow.postMessage({ type: 'cfw-parent-alive' }, origin);
+      } catch (e) {}
     }
     toolbar.style.display = show ? 'block' : 'none';
     if (!show && menuOpen) setMenuOpen(false);
@@ -809,20 +1196,37 @@
     toolbarButtons.select.textContent = root ? '全选' : '全选查看';
   }
 
+  if (!isTopFrame) {
+    window.addEventListener('message', function (e) {
+      if (e.source === window.parent &&
+          e.origin === 'https://dash.cloudflare.com' &&
+          e.data && e.data.type === 'cfw-parent-alive') {
+        parentAlive = true;
+        if (toolbar) toolbar.style.display = 'none';
+        if (menuOpen) setMenuOpen(false);
+      }
+    });
+  }
+
   document.addEventListener('focusin', function (e) {
     var root = e.target && e.target.closest ? e.target.closest('.monaco-editor') : null;
     if (root) lastFocusedRoot = root;
   }, true);
 
   var refreshTimer = null;
-  var observer = new MutationObserver(function () {
-    if (refreshTimer) return;
+  var observer = new MutationObserver(function (records) {
+    var internalOnly = records && records.length && records.every(function (r) {
+      var t = r.target;
+      return t && t.closest &&
+        t.closest('#cfw-toolbar, #cfw-mask, #cfw-toast');
+    });
+    if (internalOnly || refreshTimer) return;
     refreshTimer = setTimeout(function () { refreshTimer = null; refresh(); }, 600);
   });
   function start() {
     refresh();
     if (document.body) observer.observe(document.body, { childList: true, subtree: true });
-    setInterval(refresh, 1500);
+    setInterval(refresh, 2000);
   }
 
   if (document.body) start();

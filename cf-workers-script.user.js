@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CF Workers Script
 // @namespace    https://github.com/BrumeLointaine
-// @version      2.4.0
+// @version      2.4.1
 // @description  手机上全选、复制、粘贴替换、清空、恢复上次 Cloudflare Workers 编辑器代码，支持 Via 浏览器，可拖动悬浮按钮
 // @author       BrumeLointaine
 // @license      MIT
@@ -292,8 +292,11 @@
       }
       var ta = document.createElement('textarea');
       ta.value = text;
-      ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+      ta.readOnly = true;
+      ta.style.cssText =
+        'position:fixed;top:0;left:0;width:2em;height:2em;opacity:0.01;font-size:16px;';
       document.body.appendChild(ta);
+      ta.focus();
       ta.select();
       ta.setSelectionRange(0, text.length);
       var ok = document.execCommand('copy');
@@ -312,20 +315,26 @@
     done = done || function (ok) {
       note(ok ? '已复制（' + text.length + ' 字符）' : '复制失败，长按文本手动复制');
     };
+    if (!restoreEl && document.activeElement &&
+        (document.activeElement.tagName === 'TEXTAREA' ||
+         document.activeElement.tagName === 'INPUT')) {
+      restoreEl = document.activeElement;
+    }
+    var confirmed = legacyCopyText(text, restoreEl);
+    var gmTried = false;
     try {
       if (typeof GM_setClipboard === 'function') {
         GM_setClipboard(text, 'text');
-        done(true);
-        return;
+        gmTried = true;
       }
     } catch (e) {}
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(
         function () { done(true); },
-        function () { done(legacyCopyText(text, restoreEl)); }
+        function () { done(confirmed || gmTried); }
       );
     } else {
-      done(legacyCopyText(text, restoreEl));
+      done(confirmed || gmTried);
     }
   }
 
@@ -732,6 +741,42 @@
       status.textContent = baseDesc + ' · 框里 ' + ta.value.length + ' 字符';
     }
     function statusMsg(msg) { status.textContent = msg; }
+
+    function pasteInto() {
+      var old = ta.value;
+      ta.value = '';
+      ta.focus();
+      var pasted = false;
+      try { pasted = document.execCommand('paste'); } catch (e) {}
+      if (pasted && ta.value) {
+        refreshStatus();
+        statusMsg('已粘贴（' + ta.value.length + ' 字符），核对目标和首尾行再确认替换');
+        return;
+      }
+      ta.value = old;
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(
+          function (text) {
+            if (!text) {
+              statusMsg('剪贴板是空的，先去复制新代码，再点「粘贴」或长按文本框粘贴');
+              ta.focus();
+              return;
+            }
+            ta.value = text;
+            refreshStatus();
+            statusMsg('已粘贴（' + text.length + ' 字符），核对目标和首尾行再确认替换');
+          },
+          function () {
+            statusMsg('浏览器不让脚本读剪贴板，长按文本框选「粘贴」');
+            ta.focus();
+          }
+        );
+      } else {
+        statusMsg('浏览器不让脚本读剪贴板，长按文本框选「粘贴」');
+        ta.focus();
+      }
+    }
+
     ta.addEventListener('input', refreshStatus);
     refreshStatus();
     if (hint) statusMsg(hint);
@@ -765,28 +810,7 @@
         refreshStatus();
         ta.focus();
       }));
-      row1.appendChild(btn('粘贴', false, function () {
-        if (!(navigator.clipboard && navigator.clipboard.readText)) {
-          statusMsg('浏览器不让脚本读剪贴板，长按文本框选「粘贴」');
-          ta.focus();
-          return;
-        }
-        navigator.clipboard.readText().then(
-          function (text) {
-            if (!text) {
-              statusMsg('剪贴板是空的，先去复制新代码');
-              return;
-            }
-            ta.value = text;
-            refreshStatus();
-            statusMsg('已粘贴（' + text.length + ' 字符），核对目标和首尾行再确认替换');
-          },
-          function () {
-            statusMsg('没读到剪贴板（浏览器没给权限），长按文本框选「粘贴」');
-            ta.focus();
-          }
-        );
-      }));
+      row1.appendChild(btn('粘贴', false, pasteInto));
     } else {
       row1.appendChild(btn('复制', false, function () {
         copyText(ta.value, null, ta);
@@ -838,7 +862,7 @@
         ta.select();
         try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
       } else if (mode === 'paste' && !ta.value) {
-        ta.focus();
+        pasteInto();
       }
     }, 60);
   }
@@ -853,21 +877,7 @@
   }
 
   function pasteReplace(root) {
-    if (navigator.clipboard && navigator.clipboard.readText) {
-      navigator.clipboard.readText().then(
-        function (text) {
-          openCodeSheet(root, text || '', '粘贴替换', false, 'paste',
-            text ? '' : '剪贴板是空的，先去复制新代码，或长按文本框粘贴');
-        },
-        function () {
-          openCodeSheet(root, '', '粘贴替换', false, 'paste',
-            '没读到剪贴板，点「粘贴」重试，或长按文本框粘贴');
-        }
-      );
-    } else {
-      openCodeSheet(root, '', '粘贴替换', false, 'paste',
-        '浏览器不让脚本读剪贴板，长按文本框粘贴');
-    }
+    openCodeSheet(root, '', '粘贴替换', false, 'paste', '');
   }
 
   function restoreLast(root) {

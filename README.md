@@ -7,8 +7,8 @@ Cloudflare Workers 网页编辑器在手机上长按没有「全选」，想整�
 
 任选一个安装入口：
 
-- GreasyFork：https://update.greasyfork.org/scripts/612381/CF Workers.user.js
-- 脚本猫：https://scriptcat.org/scripts/code/9957/CF Workers.user.js
+- GreasyFork：https://greasyfork.org/zh-CN/scripts/612381-cf-workers
+- 脚本猫：https://scriptcat.org/zh-CN/script-show-page/9957
 - 脚本直链：https://raw.githubusercontent.com/BrumeLointaine/cf-workers-via-script/main/cf-workers-script.user.js
 
 打开链接后按浏览器或脚本管理器的提示安装，并确认脚本已开启。

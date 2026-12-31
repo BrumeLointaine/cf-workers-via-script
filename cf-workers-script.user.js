@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         CF Workers Script
+// @name         CF Workers
 // @namespace    https://github.com/BrumeLointaine
-// @version      2.4.1
+// @version      1.0
 // @description  手机上全选、复制、粘贴替换、清空、恢复上次 Cloudflare Workers 编辑器代码，支持 Via 浏览器，可拖动悬浮按钮
 // @author       BrumeLointaine
 // @license      MIT
@@ -742,13 +742,19 @@
     }
     function statusMsg(msg) { status.textContent = msg; }
 
-    function pasteInto() {
+    function pasteInto(force) {
+      if (!force && storageGet('cfw-paste-read-denied') === '1') {
+        statusMsg('长按文本框选「粘贴」，填好后核对目标和首尾行再确认替换');
+        ta.focus();
+        return;
+      }
       var old = ta.value;
       ta.value = '';
       ta.focus();
       var pasted = false;
       try { pasted = document.execCommand('paste'); } catch (e) {}
       if (pasted && ta.value) {
+        storageSet('cfw-paste-read-denied', '0');
         refreshStatus();
         statusMsg('已粘贴（' + ta.value.length + ' 字符），核对目标和首尾行再确认替换');
         return;
@@ -762,16 +768,19 @@
               ta.focus();
               return;
             }
+            storageSet('cfw-paste-read-denied', '0');
             ta.value = text;
             refreshStatus();
             statusMsg('已粘贴（' + text.length + ' 字符），核对目标和首尾行再确认替换');
           },
           function () {
+            storageSet('cfw-paste-read-denied', '1');
             statusMsg('浏览器不让脚本读剪贴板，长按文本框选「粘贴」');
             ta.focus();
           }
         );
       } else {
+        storageSet('cfw-paste-read-denied', '1');
         statusMsg('浏览器不让脚本读剪贴板，长按文本框选「粘贴」');
         ta.focus();
       }
@@ -810,7 +819,7 @@
         refreshStatus();
         ta.focus();
       }));
-      row1.appendChild(btn('粘贴', false, pasteInto));
+      row1.appendChild(btn('粘贴', false, function () { pasteInto(true); }));
     } else {
       row1.appendChild(btn('复制', false, function () {
         copyText(ta.value, null, ta);
